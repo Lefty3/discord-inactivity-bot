@@ -66,7 +66,22 @@ class InactivityBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.storage = Storage(Path(config.db_path))
         self._backfill_task: Optional[asyncio.Task] = None
+        self.tree.interaction_check = self._in_configured_guild
+        self.tree.on_error = self._on_command_error
         self._register_commands()
+
+    async def _in_configured_guild(self, interaction: discord.Interaction) -> bool:
+        return interaction.guild_id == self.config.guild_id
+
+    async def _on_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        if isinstance(error, app_commands.MissingPermissions):
+            await interaction.response.send_message(
+                "This command requires Manage Server permission.", ephemeral=True
+            )
+            return
+        await app_commands.CommandTree.on_error(self.tree, interaction, error)
 
     # -- lifecycle ------------------------------------------------------------------
 
@@ -260,6 +275,7 @@ class InactivityBot(discord.Client):
             min_join_age_days="Ignore members who joined more recently than this.",
         )
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def inactive_cmd(
             interaction: discord.Interaction,
             threshold: Optional[int] = None,
@@ -297,6 +313,7 @@ class InactivityBot(discord.Client):
         @app_commands.describe(user="The member to inspect.",
                                days="Look-back window (default from env).")
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def activity_cmd(interaction: discord.Interaction,
                                user: discord.Member,
                                days: Optional[int] = None):
@@ -333,6 +350,7 @@ class InactivityBot(discord.Client):
             days_lookback="How far back the message count is measured.",
         )
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def prune_announce_cmd(
             interaction: discord.Interaction,
             channel: discord.TextChannel,
@@ -384,6 +402,7 @@ class InactivityBot(discord.Client):
             dry_run="true = preview only (default). false = show kick button.",
         )
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def prune_inactive_cmd(
             interaction: discord.Interaction,
             threshold: Optional[int] = None,
@@ -419,8 +438,9 @@ class InactivityBot(discord.Client):
                     f"(higher role than the bot, or server owner) — they're excluded from the count."
                 )
 
+            kickable_members = set(kickable)
             embed, files = self._build_inactive_embed(
-                [(m, c) for m, c in inactive if m in set(kickable)],
+                [(m, c) for m, c in inactive if m in kickable_members],
                 threshold=th, days=dy,
                 only_role=only_role, exclude_role=exclude_role, min_join_age_days=min_age,
                 title_prefix="🔨 Prune preview" if not dry_run else "🧪 Prune dry-run",
@@ -437,7 +457,8 @@ class InactivityBot(discord.Client):
                                      "no one can confirm the kick. Set it in Railway first.")
                 else:
                     view = PruneConfirmView(bot=self, target_ids=[m.id for m in kickable],
-                                            threshold=th, days=dy)
+                                            threshold=th, days=dy, only_role=only_role,
+                                            exclude_role=exclude_role, min_join_age_days=min_age)
                     embed.set_footer(
                         text=f"Only <@{self.config.authorized_pruner_id}> can confirm this kick."
                     )
@@ -446,6 +467,7 @@ class InactivityBot(discord.Client):
         @self.tree.command(name="digest",
                            description="Post the monthly inactivity digest right now (bypasses schedule).")
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def digest_cmd(interaction: discord.Interaction):
             if not self.config.digest_channel_id:
                 await interaction.response.send_message(
@@ -467,6 +489,7 @@ class InactivityBot(discord.Client):
         @app_commands.describe(days="How many days back to walk (default 180).",
                                channel="Only backfill this channel (default: all readable text channels).")
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def backfill_cmd(interaction: discord.Interaction,
                                days: Optional[int] = None,
                                channel: Optional[discord.TextChannel] = None):
@@ -486,6 +509,7 @@ class InactivityBot(discord.Client):
         @self.tree.command(name="backfill_status",
                            description="Show progress of the current or last backfill.")
         @app_commands.default_permissions(manage_guild=True)
+        @app_commands.checks.has_permissions(manage_guild=True)
         async def backfill_status_cmd(interaction: discord.Interaction):
             rows = await asyncio.to_thread(self.storage.all_progress)
             running = self._backfill_task and not self._backfill_task.done()
@@ -678,19 +702,30 @@ class PruneConfirmView(discord.ui.View):
     from being reused hours later.
     """
     def __init__(self, *, bot: InactivityBot, target_ids: list[int],
-                 threshold: int, days: int):
+                 threshold: int, days: int, only_role: Optional[discord.Role],
+                 exclude_role: Optional[discord.Role], min_join_age_days: int):
         super().__init__(timeout=600)
         self.bot = bot
         self.target_ids = target_ids
         self.threshold = threshold
         self.days = days
+        self.only_role = only_role
+        self.exclude_role = exclude_role
+        self.min_join_age_days = min_join_age_days
+        self._processing = False
         self._armed = False   # flips to True after first click
 
     async def _check_authorized(self, interaction: discord.Interaction) -> bool:
         allowed = self.bot.config.authorized_pruner_id
-        if allowed == 0 or interaction.user.id != allowed:
+        if (
+            interaction.guild_id != self.bot.config.guild_id
+            or interaction.user.id != allowed
+            or not interaction.permissions.manage_guild
+            or not interaction.permissions.kick_members
+            or not interaction.app_permissions.kick_members
+        ):
             await interaction.response.send_message(
-                f"❌ Only <@{allowed}> can confirm this action." if allowed
+                "❌ Confirmation requires the configured pruner and Kick Members permission." if allowed
                 else "❌ AUTHORIZED_PRUNER_ID isn't configured.",
                 ephemeral=True,
             )
@@ -701,6 +736,11 @@ class PruneConfirmView(discord.ui.View):
                        custom_id="prune:step1")
     async def step1(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._check_authorized(interaction):
+            return
+        if self._processing:
+            await interaction.response.send_message(
+                "This confirmation is already being processed.", ephemeral=True
+            )
             return
         if not self._armed:
             self._armed = True
@@ -714,11 +754,12 @@ class PruneConfirmView(discord.ui.View):
             return
 
         # Second click — actually kick.
-        # Disable the button immediately so it can't fire twice while we work.
+        self._processing = True
+        self.stop()
         for child in self.children:
             child.disabled = True
         await interaction.response.edit_message(
-            content=f"⏳ Kicking {len(self.target_ids)} members… this may take a minute.",
+            content="⏳ Rechecking eligibility before kicking members…",
             view=self,
         )
         guild = interaction.guild
@@ -726,9 +767,20 @@ class PruneConfirmView(discord.ui.View):
             return
         reason = (f"Inactivity prune by {interaction.user} — "
                   f"≤{self.threshold} msgs in last {self.days}d")
-        kicked, failed, errors = await self.bot.perform_prune(
-            guild, self.target_ids, reason=reason,
+        inactive = await self.bot._compute_inactive(
+            guild, threshold=self.threshold, days=self.days,
+            only_role=self.only_role, exclude_role=self.exclude_role,
+            min_join_age_days=self.min_join_age_days,
         )
+        kickable, _ = self.bot._split_kickable(guild, [member for member, _ in inactive])
+        actor = interaction.user
+        eligible = {
+            member.id for member in kickable
+            if member.id != actor.id
+            and (actor.id == guild.owner_id or member.top_role < actor.top_role)
+        }
+        target_ids = [user_id for user_id in self.target_ids if user_id in eligible]
+        kicked, failed, errors = await self.bot.perform_prune(guild, target_ids, reason=reason)
         summary = f"✅ Kicked **{kicked}** members. Failed: {failed}."
         files: list[discord.File] = []
         if errors:
